@@ -6,6 +6,15 @@ import org.springframework.context.ConfigurableApplicationContext;
 import tools.jackson.databind.ObjectMapper;
 
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -14,12 +23,18 @@ import java.util.stream.Collectors;
 
 @SpringBootApplication
 public class FlattireApplication {
+    private static final String ANSI_RESET = "\u001B[0m";
+    private static final List<String> THREAD_COLORS = List.of(
+            "\u001B[94m", // bright blue
+            "\u001B[92m", // bright green
+            "\u001B[95m", // bright magenta
+            "\u001B[96m", // bright cyan
+            "\u001B[91m"  // bright red
+    );
 
     public static void main(String[] args) {
-        ConfigurableApplicationContext context = SpringApplication.run(FlattireApplication.class, args);
-
-        // IntelliJ Program arguments: --lesson=fundamentals, --lesson=modern,
-        // --lesson=compare, or --lesson=spring.
+        // IntelliJ Program arguments: --lesson=fundamentals, --lesson=threads,
+        // --lesson=modern, --lesson=compare, or --lesson=spring.
         // With no selection, run every teaching section as before.
         String selectedLesson = "all";
         for (String arg : args) {
@@ -28,18 +43,25 @@ public class FlattireApplication {
             }
         }
 
+        // The Java-only thread lesson should not start Tomcat just to close it afterward.
+        ConfigurableApplicationContext context = "threads".equals(selectedLesson)
+                ? null
+                : SpringApplication.run(FlattireApplication.class, args);
+
         switch (selectedLesson) {
             case "fundamentals" -> runFundamentals();
+            case "threads" -> runThreadLessons();
             case "modern" -> runModernJava();
             case "compare" -> showTraditionalVsModern();
             case "spring" -> runSpringConcepts(context);
             case "all" -> {
                 runFundamentals();
+                runThreadLessons();
                 runModernJava();
                 runSpringConcepts(context);
             }
             default -> System.out.println("Unknown --lesson value: " + selectedLesson
-                    + ". Choose fundamentals, modern, compare, spring, or all.");
+                    + ". Choose fundamentals, threads, modern, compare, spring, or all.");
         }
     }
 
@@ -246,6 +268,303 @@ public class FlattireApplication {
             System.out.println("join interrupted -> preserve the interrupt flag for the caller");
         }
         System.out.println("start() launches a thread; calling run() directly stays on the current thread.");
+        System.out.println("Run --lesson=threads for race, starvation, deadlock, and interruption demos.");
+    }
+
+    private static void runThreadLessons() {
+        System.out.println("\n========== THREADS: RUNNABLE DEMOS ==========");
+        long lessonStarted = System.nanoTime();
+        printThreadMethodGuide();
+        System.out.println("Worker IDs 1-5 rotate through blue, green, magenta, cyan, and red.");
+        System.out.println("Timing = end nanoTime - start nanoTime; ns / 1,000,000 = ms; ns / 1,000,000,000 = s.");
+        System.out.println("These are elapsed wall times: waits and scheduling count, not just CPU work.");
+        try {
+            showThreadExecution();
+            showThreadRace();
+            showConcurrentMap();
+            showThreadPoolStarvation();
+            showDeadlockAvoidance();
+            showThreadInterruption();
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            System.out.println("Main thread interrupted; stopping the remaining demos.");
+        } catch (ExecutionException | TimeoutException exception) {
+            System.out.println("Thread demo failed: " + exception.getClass().getSimpleName());
+        } finally {
+            printElapsed("main lesson total", lessonStarted);
+        }
+    }
+
+    private static void printThreadMethodGuide() {
+        System.out.println("\nMETHOD GUIDE: example -> return type -> what happens");
+        System.out.println("  new Thread(action, \"A\") -> Thread; object starts in NEW state");
+        System.out.println("  action.run() -> void; calls the body on the current thread");
+        System.out.println("  thread.start() -> void; schedules the body on a new thread");
+        System.out.println("  thread.join() -> void; caller waits for that thread to finish");
+        System.out.println("  Thread.currentThread() -> Thread; getName() -> String; getState() -> Thread.State");
+        System.out.println("  thread.interrupt() -> void; signals cancellation; it does not forcibly stop a thread");
+        System.out.println("  latch.countDown() -> void; subtract 1 | latch.await() -> void; wait for zero");
+        System.out.println("  synchronized(lock) -> language block; one thread owns that lock at a time");
+        System.out.println("  atomic.incrementAndGet() -> int; one safe increment");
+        System.out.println("  map.merge(\"C2\", 1, Integer::sum) -> Integer; atomic update for this key");
+        System.out.println("  Executors.newSingleThreadExecutor() -> ExecutorService with one worker");
+        System.out.println("  pool.submit(() -> 42) -> Future<Integer>; task may run later");
+        System.out.println("  future.get(150, MILLISECONDS) -> Integer; waits, or throws TimeoutException");
+        System.out.println("  future.cancel(false) -> boolean; try to cancel without interrupting a running task");
+        System.out.println("  pool.shutdown() -> void; stop new tasks | awaitTermination(1, SECONDS) -> boolean");
+        System.out.println("  pool.shutdownNow() -> List<Runnable>; requests interruption of running tasks");
+        System.out.println("  System.nanoTime() -> long; subtract two readings for elapsed time, not a clock date");
+        System.out.println("  join()/await() can throw InterruptedException; timed get() can also time out.");
+    }
+
+    private static Thread timedThread(String name, Runnable action) {
+        return new Thread(() -> {
+            long started = System.nanoTime(); // Starts when the worker begins run(), not at new Thread().
+            try {
+                action.run();
+            } finally {
+                printElapsed(name, started);
+            }
+        }, name);
+    }
+
+    private static void threadPrint(String message) {
+        String name = Thread.currentThread().getName();
+        if ("main".equals(name)) {
+            System.out.println(message);
+            return;
+        }
+        int colorIndex = switch (name) {
+            case "lesson-worker-1" -> 0;
+            case "lesson-worker-2" -> 1;
+            case "lesson-worker-3" -> 2;
+            case "lesson-worker-4" -> 3;
+            case "lesson-worker-5" -> 4;
+            default -> Math.floorMod(name.hashCode(), THREAD_COLORS.size());
+        };
+        String color = THREAD_COLORS.get(colorIndex);
+        System.out.println(color + message + ANSI_RESET);
+    }
+
+    private static void printElapsed(String label, long started) {
+        long nanos = System.nanoTime() - started;
+        threadPrint(String.format(Locale.ROOT, "%s elapsed -> %d ns -> %.3f ms -> %.9f s",
+                label, nanos, nanos / 1_000_000.0, nanos / 1_000_000_000.0));
+    }
+
+    private static void showThreadExecution() throws InterruptedException {
+        System.out.println("\n[1] run() on main; start() launches five numbered workers");
+        System.out.println("Runnable is the work to do. Calling run() directly uses the caller's thread:");
+        Runnable directCall = () -> System.out.println("direct run() -> "
+                + Thread.currentThread().getName());
+        long directStarted = System.nanoTime();
+        directCall.run();
+        printElapsed("main direct run()", directStarted);
+
+        List<Thread> workers = new ArrayList<>();
+        List<Integer> printOrder = new ArrayList<>();
+        // All workers reach the gate before main releases them together.
+        CountDownLatch allReady = new CountDownLatch(5);
+        CountDownLatch startTogether = new CountDownLatch(1);
+        System.out.println("Start order -> [1, 2, 3, 4, 5]");
+        System.out.println("Each start() creates a separate execution path; each worker waits at one gate.");
+        for (int id = 1; id <= 5; id++) {
+            final int workerId = id;
+            Thread worker = timedThread("lesson-worker-" + workerId, () -> {
+                allReady.countDown();
+                try {
+                    startTogether.await();
+                } catch (InterruptedException exception) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                // Record and print as one action so the list matches the visible line order.
+                synchronized (printOrder) {
+                    printOrder.add(workerId);
+                    threadPrint("worker id=" + workerId + " -> "
+                            + Thread.currentThread().getName());
+                }
+            });
+            workers.add(worker);
+            if (workerId == 1) {
+                System.out.println("worker 1 before start() -> Thread.State " + worker.getState());
+            }
+            worker.start();
+        }
+        try {
+            allReady.await();
+            System.out.println("All five reached the gate -> main releases them now.");
+        } finally {
+            startTogether.countDown();
+        }
+        for (Thread worker : workers) {
+            worker.join();
+        }
+        System.out.println("Print order -> " + printOrder + " (may differ on another run)");
+        System.out.println("worker 1 after join() -> Thread.State " + workers.get(0).getState());
+        System.out.println("The scheduler chooses who runs next; even the original order is possible.");
+        System.out.println("synchronized(printOrder) makes the recorded order match the worker-id lines.");
+        System.out.println("join() waited for all five before main read the final print order.");
+    }
+
+    private static void showThreadRace() throws InterruptedException {
+        System.out.println("\n[2] Race condition: two reads of 0, then two writes of 1");
+        System.out.println("count++ means read -> add -> write; those are separate steps for a plain int.");
+        int[] sharedCount = {0}; // One mutable heap object shared by both workers.
+        CountDownLatch bothRead = new CountDownLatch(2);
+        CountDownLatch allowWrites = new CountDownLatch(1);
+        Runnable unsafeIncrement = () -> {
+            int oldValue = sharedCount[0];
+            threadPrint(Thread.currentThread().getName() + " reads " + oldValue);
+            bothRead.countDown();
+            try {
+                allowWrites.await();
+            } catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            sharedCount[0] = oldValue + 1;
+            threadPrint(Thread.currentThread().getName() + " writes " + (oldValue + 1));
+        };
+
+        Thread first = timedThread("race-A", unsafeIncrement);
+        Thread second = timedThread("race-B", unsafeIncrement);
+        first.start();
+        second.start();
+        try {
+            bothRead.await();
+            System.out.println("Both workers already read 0 -> release them to write.");
+        } finally {
+            allowWrites.countDown(); // Never leave the workers parked if main is interrupted.
+        }
+        first.join();
+        second.join();
+        System.out.println("int[] sharedCount -> expected 2, actual " + sharedCount[0]);
+        System.out.println("Both wrote 1, so one increment was lost. join() cannot repair that.");
+
+        AtomicInteger safeCount = new AtomicInteger();
+        Thread safeFirst = timedThread("atomic-A", () -> safeCount.incrementAndGet());
+        Thread safeSecond = timedThread("atomic-B", () -> safeCount.incrementAndGet());
+        safeFirst.start();
+        safeSecond.start();
+        safeFirst.join();
+        safeSecond.join();
+        System.out.println("AtomicInteger.incrementAndGet() -> actual " + safeCount.get());
+        System.out.println("AtomicInteger makes each increment one indivisible update.");
+        System.out.println("The latches only force the bad ordering for this demonstration.");
+    }
+
+    private static void showConcurrentMap() throws InterruptedException {
+        System.out.println("\n[3] ConcurrentHashMap: count one key from two threads");
+        System.out.println("Two workers each add 1 to key C2 a thousand times -> expected 2000.");
+        ConcurrentHashMap<String, Integer> counts = new ConcurrentHashMap<>();
+        Runnable count = () -> {
+            for (int index = 0; index < 1_000; index++) {
+                counts.merge("C2", 1, Integer::sum);
+            }
+        };
+        Thread first = timedThread("map-A", count);
+        Thread second = timedThread("map-B", count);
+        first.start();
+        second.start();
+        first.join();
+        second.join();
+        System.out.println("map.get(\"C2\") -> Integer -> " + counts.get("C2") + " (expected 2000)");
+        System.out.println("merge(key, 1, Integer::sum) -> insert 1 or atomically add 1 to that key.");
+        System.out.println("A thread-safe map does not make a separate get() then put() atomic.");
+        System.out.println("join() makes main wait before reading the final map value.");
+    }
+
+    private static void showThreadPoolStarvation()
+            throws InterruptedException, ExecutionException, TimeoutException {
+        System.out.println("\n[4] Starvation: one pool worker waits for work queued behind it");
+        System.out.println("The pool has one worker. The outer task occupies it and submits an inner task.");
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            Future<String> outer = pool.submit(() -> {
+                long outerStarted = System.nanoTime();
+                try {
+                    Future<Integer> inner = pool.submit(() -> 42);
+                    threadPrint("outer worker -> inner is queued, but no worker is free to run it");
+                    try {
+                        inner.get(150, TimeUnit.MILLISECONDS);
+                        return "unexpected: inner task ran while outer held the only worker";
+                    } catch (TimeoutException expected) {
+                        inner.cancel(false);
+                        return "inner task stayed queued -> Future.get() timed out";
+                    } catch (InterruptedException exception) {
+                        Thread.currentThread().interrupt();
+                        inner.cancel(true);
+                        return "outer worker interrupted -> inner task cancelled";
+                    }
+                } finally {
+                    printElapsed("pool outer task", outerStarted);
+                }
+            });
+            System.out.println(outer.get(2, TimeUnit.SECONDS));
+            System.out.println("The queued inner task was cancelled before running, so it has no run time.");
+            System.out.println("get(timeout) only stops the wait; cancel(false) stops the queued inner task.");
+            System.out.println("Fix -> do the inner work directly or structure tasks without this wait cycle.");
+        } finally {
+            pool.shutdown();
+            if (!pool.awaitTermination(1, TimeUnit.SECONDS)) {
+                pool.shutdownNow();
+            }
+            System.out.println("Pool cleanup -> stop accepting work, wait, then request interruption if needed.");
+        }
+    }
+
+    private static void showDeadlockAvoidance() throws InterruptedException {
+        System.out.println("\n[5] Deadlock: a lock order cycle, then a safe lock order");
+        System.out.println("synchronized(lock) gives one thread that lock until its block exits.");
+        System.out.println("Risk (not executed): A holds left -> waits right; B holds right -> waits left.");
+        System.out.println("A: synchronized(left) { synchronized(right) { ... } }");
+        System.out.println("B: synchronized(right) { synchronized(left) { ... } }");
+        Object left = new Object();
+        Object right = new Object();
+        AtomicInteger completed = new AtomicInteger();
+        Runnable safeWork = () -> {
+            synchronized (left) {
+                synchronized (right) {
+                    completed.incrementAndGet();
+                }
+            }
+        };
+        Thread first = timedThread("lock-A", safeWork);
+        Thread second = timedThread("lock-B", safeWork);
+        first.start();
+        second.start();
+        first.join();
+        second.join();
+        System.out.println("Both lock left then right -> completed " + completed.get() + " of 2");
+        System.out.println("A worker may wait for left, but it never holds right while waiting for left.");
+        System.out.println("Fix -> use the same lock order everywhere; blocks release locks on exit.");
+    }
+
+    private static void showThreadInterruption() throws InterruptedException {
+        System.out.println("\n[6] Cancellation: interrupt a waiting worker and join it");
+        System.out.println("The worker waits on a latch that main will never open normally.");
+        CountDownLatch workerStarted = new CountDownLatch(1);
+        CountDownLatch neverReleased = new CountDownLatch(1);
+        Thread waiting = timedThread("interrupt-worker", () -> {
+            workerStarted.countDown();
+            try {
+                neverReleased.await();
+            } catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+                threadPrint("worker caught InterruptedException -> restored flag and exited");
+            }
+        });
+        waiting.start();
+        try {
+            workerStarted.await();
+            System.out.println("main -> worker started; calling interrupt() to request a stop");
+        } finally {
+            waiting.interrupt(); // Release the worker even if main stops waiting early.
+        }
+        waiting.join();
+        System.out.println("await() threw InterruptedException; worker restored its flag and returned.");
+        System.out.println("interrupt() is a request, not a forced kill; join() confirms it finished.");
     }
 
     private static void showOptionals() {
